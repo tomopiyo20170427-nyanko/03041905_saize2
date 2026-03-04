@@ -1,0 +1,256 @@
+"""
+app.py - Flaskアプリケーション本体 v6
+"""
+import os
+from flask import Flask, render_template, jsonify, request, session
+from datetime import datetime
+from menu_data import MENU_DATA
+
+EXTRA_CATEGORIES = []
+
+CUSTOMIZE_OPTIONS = {
+    100: ["チーズ多め", "チーズ少なめ", "よく焼き", "辛さ控えめ"],
+    101: ["チーズ多め", "よく焼き", "辛さ控えめ"],
+    102: ["チーズ多め", "チーズ少なめ", "よく焼き"],
+    200: ["麺硬め", "麺柔らかめ", "辛さ控えめ", "パルメザンチーズ多め"],
+    201: ["麺硬め", "麺柔らかめ", "パルメザンチーズ多め"],
+    202: ["麺硬め", "麺柔らかめ"],
+    203: ["麺硬め", "麺柔らかめ", "辛さ控えめ"],
+    300: ["よく焼き", "チーズ多め", "薄焼き"],
+    400: ["よく焼き", "焼き加減柔らかめ", "付け合わせ少なめ"],
+    500: ["ドレッシング少なめ", "ドレッシング別添え", "ドレッシングなし"],
+    601: ["氷少なめ", "氷多め", "氷なし", "温かめ"],
+    602: ["氷少なめ", "氷多め", "氷なし"],
+    603: ["氷少なめ", "氷なし"],
+    700: ["甘さ控えめ"],
+}
+
+CATEGORY_OPTIONS = {
+    "ドリア・グラタン": ["チーズ多め", "チーズ少なめ", "よく焼き", "辛さ控えめ"],
+    "パスタ":          ["麺硬め", "麺柔らかめ", "パルメザンチーズ多め", "辛さ控えめ"],
+    "ピザ":            ["よく焼き", "薄焼き", "チーズ多め"],
+    "メインディッシュ": ["よく焼き", "焼き加減柔らかめ", "付け合わせ少なめ"],
+    "オードブル":       ["温かめ", "取り皿別途"],
+    "サラダ":          ["ドレッシング少なめ", "ドレッシング別添え", "ドレッシングなし"],
+    "スープ":          ["熱め", "量多め"],
+    "ドリンク":        ["氷少なめ", "氷多め", "氷なし", "温かめ"],
+    "デザート":        ["甘さ控えめ"],
+}
+
+STORE_STATUS = {
+    "congestion":   "low",
+    "kitchen_wait": 10,
+    "note":         "",
+    "updated_at":   "",
+}
+
+def create_app():
+    app = Flask(__name__)
+    app.secret_key = os.environ.get("SECRET_KEY", "saizeriya-selforder-2024")
+    orders_store = {}
+    cart_store   = {}
+    table_store  = {}
+
+    def get_sid():
+        if "sid" not in session:
+            import uuid
+            session["sid"] = str(uuid.uuid4())
+        return session["sid"]
+
+    @app.route("/")
+    def index():
+        return render_template("index.html")
+
+    @app.route("/api/table", methods=["POST"])
+    def set_table():
+        sid = get_sid(); data = request.get_json()
+        tn = data.get("table_number"); pc = data.get("person_count", 1)
+        if not tn or int(tn) < 1:
+            return jsonify({"ok": False, "error": "テーブル番号を正しく入力してください"}), 400
+        table_store[sid] = {"table_number": int(tn), "person_count": int(pc)}
+        cart_store.setdefault(sid, []); orders_store.setdefault(sid, [])
+        return jsonify({"ok": True, "table": table_store[sid]})
+
+    @app.route("/api/table", methods=["GET"])
+    def get_table():
+        return jsonify(table_store.get(get_sid(), {}))
+
+    @app.route("/api/menu/<int:menu_no>")
+    def get_menu_item(menu_no):
+        item = MENU_DATA.get(menu_no)
+        if not item: return jsonify({"ok": False, "error": "見つかりません"}), 404
+        opts = CUSTOMIZE_OPTIONS.get(menu_no)
+        if opts is None: opts = CATEGORY_OPTIONS.get(item.get("category", ""), [])
+        return jsonify({"ok": True, "item": {"menu_no": menu_no, **item}, "customize_options": opts})
+
+    @app.route("/api/menu")
+    def get_all_menu():
+        cats = {}
+        for no, item in MENU_DATA.items():
+            cats.setdefault(item["category"], []).append({"menu_no": no, **item})
+        return jsonify({"ok": True, "categories": cats})
+
+    @app.route("/api/categories")
+    def get_categories():
+        cats = list(dict.fromkeys([i["category"] for i in MENU_DATA.values()] + EXTRA_CATEGORIES))
+        return jsonify({"ok": True, "categories": cats})
+
+    @app.route("/api/staff/customize/<int:menu_no>", methods=["GET"])
+    def staff_get_customize(menu_no):
+        return jsonify({"ok": True, "options": CUSTOMIZE_OPTIONS.get(menu_no, [])})
+
+    @app.route("/api/staff/customize/<int:menu_no>", methods=["POST"])
+    def staff_set_customize(menu_no):
+        data = request.get_json(); opts = data.get("options", [])
+        CUSTOMIZE_OPTIONS[menu_no] = [str(o).strip() for o in opts if str(o).strip()]
+        return jsonify({"ok": True, "options": CUSTOMIZE_OPTIONS[menu_no]})
+
+    @app.route("/api/cart", methods=["GET"])
+    def get_cart():
+        sid = get_sid(); cart = cart_store.get(sid, [])
+        return jsonify({"ok": True, "cart": cart, "total": sum(i["price"]*i["qty"] for i in cart)})
+
+    @app.route("/api/cart/add", methods=["POST"])
+    def add_to_cart():
+        sid = get_sid(); data = request.get_json()
+        menu_no = int(data.get("menu_no", 0)); qty = int(data.get("qty", 1))
+        customize = (data.get("customize") or "").strip()
+        item = MENU_DATA.get(menu_no)
+        if not item: return jsonify({"ok": False, "error": "メニューが見つかりません"}), 404
+        cart = cart_store.setdefault(sid, [])
+        if customize:
+            cart.append({"menu_no": menu_no, "name": item["name"], "price": item["price"], "qty": qty, "customize": customize})
+        else:
+            ex = next((c for c in cart if c["menu_no"] == menu_no and not c.get("customize")), None)
+            if ex: ex["qty"] += qty
+            else: cart.append({"menu_no": menu_no, "name": item["name"], "price": item["price"], "qty": qty, "customize": ""})
+        total = sum(i["price"]*i["qty"] for i in cart)
+        return jsonify({"ok": True, "cart": cart, "total": total})
+
+    @app.route("/api/cart/update", methods=["POST"])
+    def update_cart():
+        sid = get_sid(); data = request.get_json()
+        menu_no = int(data.get("menu_no", 0)); qty = int(data.get("qty", 0)); idx = data.get("idx")
+        cart = cart_store.get(sid, [])
+        if idx is not None:
+            i = int(idx)
+            if qty <= 0:
+                if 0 <= i < len(cart): cart.pop(i)
+            else:
+                if 0 <= i < len(cart): cart[i]["qty"] = qty
+            cart_store[sid] = cart
+        else:
+            if qty <= 0: cart_store[sid] = [c for c in cart if c["menu_no"] != menu_no]
+            else:
+                for c in cart:
+                    if c["menu_no"] == menu_no: c["qty"] = qty; break
+        cart = cart_store.get(sid, [])
+        return jsonify({"ok": True, "cart": cart, "total": sum(i["price"]*i["qty"] for i in cart)})
+
+    @app.route("/api/cart/remove", methods=["POST"])
+    def remove_from_cart():
+        sid = get_sid(); data = request.get_json()
+        idx = data.get("idx"); menu_no = int(data.get("menu_no", 0))
+        cart = cart_store.get(sid, [])
+        if idx is not None:
+            i = int(idx)
+            if 0 <= i < len(cart): cart.pop(i)
+            cart_store[sid] = cart
+        else:
+            cart_store[sid] = [c for c in cart if c["menu_no"] != menu_no]
+        cart = cart_store.get(sid, [])
+        return jsonify({"ok": True, "cart": cart, "total": sum(i["price"]*i["qty"] for i in cart)})
+
+    @app.route("/api/order/confirm", methods=["POST"])
+    def confirm_order():
+        sid = get_sid(); data = request.get_json() or {}
+        order_type = data.get("order_type", "dine_in")
+        cart = cart_store.get(sid, [])
+        if not cart: return jsonify({"ok": False, "error": "カートが空です"}), 400
+        total = sum(i["price"]*i["qty"] for i in cart)
+        order = {"id": len(orders_store.get(sid, []))+1, "time": datetime.now().strftime("%H:%M"),
+                 "items": [dict(c) for c in cart], "total": total, "order_type": order_type}
+        orders_store.setdefault(sid, []).append(order); cart_store[sid] = []
+        return jsonify({"ok": True, "order": order})
+
+    @app.route("/api/orders", methods=["GET"])
+    def get_orders():
+        sid = get_sid()
+        return jsonify({"ok": True, "orders": list(reversed(orders_store.get(sid, []))),
+                        "grand_total": sum(o["total"] for o in orders_store.get(sid, []))})
+
+    @app.route("/api/store-status", methods=["GET"])
+    def get_store_status():
+        return jsonify({"ok": True, **STORE_STATUS})
+
+    @app.route("/api/staff/store-status", methods=["POST"])
+    def set_store_status():
+        data = request.get_json()
+        if data.get("congestion") in ("low", "mid", "high"):
+            STORE_STATUS["congestion"] = data["congestion"]
+        if data.get("kitchen_wait") is not None:
+            try: STORE_STATUS["kitchen_wait"] = max(1, int(data["kitchen_wait"]))
+            except: pass
+        STORE_STATUS["note"] = (data.get("note") or "").strip()
+        STORE_STATUS["updated_at"] = datetime.now().strftime("%H:%M")
+        return jsonify({"ok": True, **STORE_STATUS})
+
+    @app.route("/api/staff/update-price", methods=["POST"])
+    def staff_update_price():
+        data = request.get_json()
+        try: menu_no = int(data.get("menu_no",0)); new_price = int(data.get("price",0))
+        except: return jsonify({"ok": False, "error": "値が不正です"}), 400
+        if menu_no not in MENU_DATA: return jsonify({"ok": False, "error": "メニューが見つかりません"}), 404
+        if new_price < 1: return jsonify({"ok": False, "error": "価格は1円以上"}), 400
+        MENU_DATA[menu_no]["price"] = new_price
+        return jsonify({"ok": True, "menu_no": menu_no, "price": new_price})
+
+    @app.route("/api/staff/add-item", methods=["POST"])
+    def staff_add_item():
+        data = request.get_json()
+        name = (data.get("name") or "").strip(); category = (data.get("category") or "").strip()
+        try: price = int(data.get("price", 0))
+        except: price = 0
+        if not name or not category or price < 1:
+            return jsonify({"ok": False, "error": "入力値が不正です"}), 400
+        new_no = 900
+        while new_no in MENU_DATA: new_no += 1
+        MENU_DATA[new_no] = {"name": name, "category": category, "price": price}
+        return jsonify({"ok": True, "menu_no": new_no, "name": name})
+
+    @app.route("/api/staff/delete-item", methods=["POST"])
+    def staff_delete_item():
+        data = request.get_json()
+        try: menu_no = int(data.get("menu_no", 0))
+        except: return jsonify({"ok": False, "error": "値が不正です"}), 400
+        if menu_no not in MENU_DATA: return jsonify({"ok": False, "error": "メニューが見つかりません"}), 404
+        name = MENU_DATA[menu_no]["name"]; del MENU_DATA[menu_no]
+        return jsonify({"ok": True, "menu_no": menu_no, "name": name})
+
+    @app.route("/api/staff/add-category", methods=["POST"])
+    def staff_add_category():
+        data = request.get_json(); cat = (data.get("category") or "").strip()
+        if not cat: return jsonify({"ok": False, "error": "カテゴリ名を入力してください"}), 400
+        existing = list(dict.fromkeys([i["category"] for i in MENU_DATA.values()] + EXTRA_CATEGORIES))
+        if cat in existing: return jsonify({"ok": False, "error": "そのカテゴリはすでに存在します"}), 400
+        EXTRA_CATEGORIES.append(cat)
+        return jsonify({"ok": True, "category": cat})
+
+    @app.route("/api/session/reset", methods=["POST"])
+    def reset_session():
+        sid = get_sid()
+        cart_store[sid] = []; orders_store[sid] = []; table_store.pop(sid, None); session.pop("sid", None)
+        return jsonify({"ok": True})
+
+    @app.route("/api/call-staff", methods=["POST"])
+    def call_staff():
+        return jsonify({"ok": True, "message": "店員を呼び出しています"})
+
+    @app.route("/api/payment-request", methods=["POST"])
+    def payment_request():
+        sid = get_sid()
+        grand_total = sum(o["total"] for o in orders_store.get(sid, [])) + \
+                      sum(c["price"]*c["qty"] for c in cart_store.get(sid, []))
+        return jsonify({"ok": True, "grand_total": grand_total})
+
+    return app
